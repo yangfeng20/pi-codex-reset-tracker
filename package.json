@@ -1,0 +1,34 @@
+{
+  "name": "pi-codex-reset-tracker",
+  "version": "1.0.0",
+  "description": "Pi 扩展: 在状态栏追踪 Tibo 宣布的 Codex 全局额度重置计划(北京时间 + 倒计时), 支持 /codex-reset-tracker 详情面板与新公告提醒",
+  "type": "module",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "codex",
+    "openai",
+    "usage-reset",
+    "statusline"
+  ],
+  "license": "MIT",
+  "files": [
+    "pi-codex-reset-tracker.ts",
+    "scripts",
+    "test",
+    "CHANGELOG.md"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/tracker.test.ts",
+    "install-ext": "node scripts/install.mjs",
+    "smoke": "node scripts/smoke-load.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./pi-codex-reset-tracker.ts"
+    ]
+  }
+}
