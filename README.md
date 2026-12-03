@@ -1,5 +1,7 @@
 # pi-codex-reset-tracker
 
+> 源码仓库: https://github.com/yangfeng20/pi-codex-reset-tracker
+
 Pi 全局扩展: 自动追踪 Tibo(OpenAI Codex 负责人)在 X 上宣布的 Codex 全局额度重置计划,
 在 Pi 底部状态栏展示下一次重置时间(北京时间)与倒计时。
 

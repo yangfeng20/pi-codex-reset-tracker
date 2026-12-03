@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.1] - 2026-12-03
+
+- package.json 补充 repository / bugs / homepage 字段, npm 页面关联 GitHub 源码仓库
+- README 增加源码仓库链接
+
 ## [1.0.0] - 2026-12-03
 
 首个版本。
