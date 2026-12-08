@@ -1,6 +1,6 @@
 {
   "name": "pi-codex-reset-tracker",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Pi 扩展: 在状态栏追踪 Tibo 宣布的 Codex 全局额度重置计划(北京时间 + 倒计时), 支持 /codex-reset-tracker 详情面板与新公告提醒",
   "type": "module",
   "homepage": "https://github.com/yangfeng20/pi-codex-reset-tracker#readme",
