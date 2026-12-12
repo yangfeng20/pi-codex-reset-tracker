@@ -318,6 +318,54 @@ test("isCompletionText 与 findCompletionTs: 兼容 is done 与纯中文, 并排
   eq(findCompletionTs(realLike, undefined), Date.parse("2026-12-03T07:47:17.000Z"));
 });
 
+test("回归: 'Reset landed.' 类用量重置记录应认定为最近一次重置(12/12 线上真实数据)", () => {
+  eq(isCompletionText("Reset landed."), true);
+  eq(isCompletionText("The reset finally landed overnight."), true);
+  eq(isCompletionText("重置已落地。"), true);
+  eq(isCompletionText("The reset will land by EOD."), false);
+  eq(isCompletionText("The reset has not landed yet."), false);
+  eq(isCompletionText("明天再次重置"), false);
+
+  const payload: StatusPayload = {
+    latest_update: {
+      id: "2131602423676641488",
+      announcedAt: "2026-12-12T04:09:55.000Z",
+      title: { en: "A Codex usage reset was reported", zh: "Codex 用量重置记录" },
+      summary: {
+        en: 'Source excerpt: “Happy GPT-6.3 Astra day. Reset landed.” Read the original for full eligibility and timing.',
+        zh: '原帖摘录：“Happy GPT-6.3 Astra day. Reset landed.” 完整适用条件和发放时间请查看原文。',
+      },
+    },
+    latest_confirmed_reset: {
+      id: "2103911959544610829",
+      announcedAt: "2026-09-26T18:17:54.000Z",
+      title: { en: "Paid-user reset rollout confirmed complete", zh: "付费用户重置推送已确认完成" },
+      summary: { en: "Resets all propagated.", zh: "重置已全部推送。" },
+    },
+    latest_broad_reset: {
+      id: "2103911959544610829",
+      announcedAt: "2026-09-26T18:17:54.000Z",
+      title: { en: "Paid-user reset rollout confirmed complete", zh: "付费用户重置推送已确认完成" },
+      summary: { en: "Resets all propagated.", zh: "重置已全部推送。" },
+    },
+    scheduled: {
+      scheduledFor: null,
+      event: {
+        id: "2102463847714247142",
+        announcedAt: "2026-09-22T18:23:37.000Z",
+        title: { zh: "正在向 Plus、Pro 和 Business 账户加载储备重置额度" },
+        summary: { zh: "原帖未说明额度数值或完成时间，也未确认加载已完成；应视为进行中。" },
+      },
+    },
+    meta: { checked_at: "2026-12-12T07:46:05.974Z", fresh: true },
+  };
+
+  eq(buildDisplay(payload, Date.parse("2026-12-12T07:46:00.000Z")).text, "Tibo ✓ 12/12 12:09 已重置");
+
+  const nextDay: StatusPayload = { ...payload, meta: { checked_at: "2026-12-14T05:00:00.000Z", fresh: true } };
+  eq(buildDisplay(nextDay, Date.parse("2026-12-14T05:09:55.000Z")).text, "Tibo: 暂无计划 (上次 2d 前)");
+});
+
 test("hasActiveSchedule 与 pickPrimaryAnnouncement: scheduledFor 为 null 时不被旧 scheduled.event 遮挡", () => {
   const staleScheduled = makePayload({
     scheduled: {

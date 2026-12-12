@@ -115,14 +115,14 @@ export type PiModelLike = {
   baseUrl?: string;
 } | null | undefined;
 
-/** 英文完成类措辞 */
-const EN_COMPLETION_RE = /\b(all done|is done|reset(?:s)?\s+(?:is|are)\s+done|all propagated|propagated|rollout confirmed|complete[ds]?)\b/i;
+/** 英文完成类措辞(含 "Reset landed." 类落地措辞, 间隔容忍如 "the reset finally landed") */
+const EN_COMPLETION_RE = /\b(all done|is done|reset(?:s)?\s+(?:is|are)\s+done|all propagated|propagated|rollout confirmed|complete[ds]?|reset(?:s)?\b[^.?!;\n]{0,20}\b(?:has\s+|have\s+)?landed|(?:reset(?:s)?|quota|credits?|limits?|usage)\b[^.?!;\n]{0,20}\b(?:is|are)\s+back|(?:reset(?:s)?|quota|credits?|limits?|usage)\b[^.?!;\n]{0,20}\b(?:has\s+|have\s+)?been\s+(?:restored|refreshed|credited))\b/i;
 
-/** 中文完成类措辞(不依赖 \b) */
-const ZH_COMPLETION_RE = /(?:已(?:全部)?(?:重置|完成|推送)|重置完成)/;
+/** 中文完成类措辞(不依赖 \b, 含 "重置已落地/到账" 类表述) */
+const ZH_COMPLETION_RE = /(?:已(?:全部)?(?:重置|完成|推送|落地|到账)|重置完成|(?:重置|额度|积分|用量)[^。；！\n]{0,8}(?:已)?(?:落地|到账|恢复))/;
 
-/** 否定/未完成语境, 用于过滤如 "does not confirm ... finished" 或 "未确认加载已完成" */
-const NEGATED_COMPLETION_RE = /\b(?:not|no|never|haven't|hasn't|didn't|unconfirmed|doesn't|does not|did not)\b[^.?!;\n]{0,40}\b(?:done|propagated|confirmed|complete[ds]?|finished|applied)\b|(?:未|尚未|并未|没有|并非)[^。；！\n]{0,12}(?:确认[^。；！\n]{0,12})?(?:重置|完成|推送)/i;
+/** 否定/未完成语境, 用于过滤如 "does not confirm ... finished" / "尚未落地" 或 "未确认加载已完成" */
+const NEGATED_COMPLETION_RE = /\b(?:not|no|never|haven't|hasn't|didn't|unconfirmed|doesn't|does not|did not)\b[^.?!;\n]{0,40}\b(?:done|propagated|confirmed|complete[ds]?|finished|applied|landed|back|restored|refreshed|credited)\b|(?:未|尚未|并未|没有|并非)[^。；！\n]{0,12}(?:确认[^。；！\n]{0,12})?(?:重置|完成|推送|落地|到账|恢复)/i;
 
 /** 精确时间措辞, 如 "at 4pm" / "at 16:00"; 未命中一律按截止语义("前")展示 */
 const PRECISE_TIME_RE = /\bat\s+\d{1,2}(:\d{2})?\s*(a\.?m\.?|p\.?m\.?|utc|pt|et|est|pst)?\b/i;
