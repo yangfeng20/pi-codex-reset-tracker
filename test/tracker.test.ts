@@ -15,6 +15,9 @@ import { join } from "node:path";
 
 import extension, {
   buildDisplay,
+  mergeSources,
+  parseDigest,
+  DIGEST_URL,
   buildPanelLines,
   createTrackerPanel,
   currentAnnouncementId,
@@ -70,6 +73,156 @@ function makePayload(overrides: Partial<StatusPayload> = {}): StatusPayload {
 
 /* ==================== 单元测试 ==================== */
 
+const holidayNow = Date.parse("2026-12-28T02:00:00Z");
+const holiday: StatusPayload = {
+  latest_update: {
+    id: "2137338978378641753",
+    kind: "regular",
+    announcedAt: "2026-12-28T00:04:56.000Z",
+    sourceUrl: "https://x.com/thsottiaux/status/2137338978378641753",
+    summary: { en: "At 4pm PST today, something was pressed. It takes 10-15 minutes for the world to notice." },
+  },
+  latest_confirmed_reset: { id: "2103911959544610829", announcedAt: "2026-09-26T18:17:54.000Z" },
+  scheduled: { event: { kind: "banked", id: "2102463847714247142", announcedAt: "2026-09-22T18:23:37Z" }, scheduledFor: null },
+  meta: { checked_at: "2026-12-28T02:00:00Z", fresh: true },
+};
+
+test("12/28 回归: 仅有 NextReset 时展示待核实动态, 不让 9 月旧记录冒充最近重置", () => {
+  const text = buildDisplay(holiday, holidayNow).text;
+  match(text, /动态 12\/28 08:04 待核实/);
+  match(text, /下次 待公布/);
+  ok(!text.includes("92d"));
+});
+
+const rssItem = "<item><title>Codex / ChatGPT: Third holiday Codex reset pressed at 4pm PST</title>" +
+  "<link>https://x.com/thsottiaux/status/2137338978378641753</link>" +
+  "<pubDate>Mon, 28 Dec 2026 00:04:56 +0000</pubDate>" +
+  "<description>Limit reset. Status: Staff post. Source @thsottiaux.</description></item>";
+const rss = (items: string) => "<rss><channel>" + items + "</channel></rss>";
+
+test("双源归并: 北京时间 08:00 触发与 08:04 公告分开, 同一原帖只存一次", () => {
+  const feed = parseDigest(rss(rssItem + rssItem), holidayNow);
+  const data = mergeSources(null, holiday, feed, holidayNow)!;
+  eq(data.history?.length, 2);
+  eq(buildDisplay(data, holidayNow).text, "Tibo ↻ 上次 12/28 08:00 已触发 | 下次 待公布");
+  const panel = buildPanelLines(data, false, holidayNow).join("\n");
+  match(panel, /上次触发 12\/28 08:00/);
+  match(panel, /公告: 12\/28 08:04/);
+  match(panel, /something was pressed/);
+  ok(!/92天|已重置|09\/2/.test(panel));
+  eq(currentAnnouncementId(data), holiday.latest_update?.id);
+});
+
+test("RSS: 无关平台、储备、预估、未来发布时间、非法链接均不得算作已重置", () => {
+  const noise = [
+    rssItem.replace("Codex / ChatGPT:", "Claude:"),
+    rssItem.replace("Limit reset.", "Banked reset."),
+    rssItem.replace("Staff post", "Estimate"),
+    rssItem.replace("28 Dec", "29 Dec"),
+    rssItem.replace("x.com", "x.com.invalid"),
+  ];
+  eq(parseDigest(rss(noise.join("")), holidayNow).length, 0);
+  const feed = parseDigest(rss(rssItem.replace("pressed at 4pm PST", "unfamiliar wording")), holidayNow);
+  const data = mergeSources(null, null, feed, holidayNow)!;
+  eq(buildDisplay(data, holidayNow).text, "Tibo ↻ 上次公告 12/28 08:04 重置记录 | 下次 待公布 !单源");
+  eq(pickPrimaryAnnouncement(data)?.sourceUrl, holiday.latest_update?.sourceUrl);
+});
+
+test("历史回退、空响应或双源断网不会抹掉最近触发和未来计划, 过期计划自动退出", () => {
+  const feed = parseDigest(rss(rssItem), holidayNow);
+  const plan = { event: makeEvent({ id: "plan", announcedAt: "2026-12-28T01:00:00Z" }), scheduledFor: "2026-12-29T00:00:00Z" };
+  const first = mergeSources(null, { ...holiday, scheduled: plan }, feed, holidayNow)!;
+  const second = mergeSources(JSON.parse(JSON.stringify(first)), {
+    latest_update: holiday.latest_confirmed_reset, scheduled: holiday.scheduled,
+  }, null, holidayNow)!;
+  eq(currentAnnouncementId(second), "plan");
+  eq(buildDisplay(second, holidayNow).text, "Tibo ↻ 上次 12/28 08:00 已触发 | 下次 12/29 08:00 前 (22h) !单源");
+  eq(mergeSources(second, null, null, holidayNow), second);
+  const expired = buildDisplay(second, Date.parse("2026-12-29T02:00:00Z"));
+  match(expired.text, /下次 待公布/);
+  ok(!expired.text.includes("已重置"));
+});
+
+test("储备额度即使有时间或完成文案, 也不参与普通重置或倒计时", () => {
+  const banked = makeEvent({ kind: "banked", summary: { en: "Banked reset landed." } });
+  const p = makePayload({ latest_update: banked, latest_confirmed_reset: banked,
+    scheduled: { event: banked, scheduledFor: "2026-12-29T00:00:00Z" }, meta: undefined });
+  eq(buildDisplay(p, holidayNow).text, "Tibo ↻ 上次 未知 | 下次 待公布");
+  eq(currentAnnouncementId(p), null);
+});
+
+test("同帖补全和异源降级: 即使下一条动态难以判断, 历史触发记录仍保留", () => {
+  const feed = parseDigest(rss(rssItem), holidayNow);
+  const first = mergeSources(null, null, feed, holidayNow)!;
+  const next = mergeSources(first, holiday, null, holidayNow)!;
+  eq(detectNewAnnouncement(next, currentAnnouncementId(first)), null);
+  const update = makeEvent({ id: "new", announcedAt: "2026-12-28T01:00:00Z", summary: { en: "More news soon." } });
+  const third = mergeSources(next, { latest_update: update }, [], holidayNow)!;
+  match(buildDisplay(third, holidayNow).text, /动态 12\/28 09:00 待核实/);
+  match(buildPanelLines(third, false, holidayNow).join("\n"), /历史触发 12\/28 08:00/);
+  eq(detectNewAnnouncement(third, currentAnnouncementId(next)), "new");
+});
+
+test("无时间预告: 只提示近期普通预告, 到期或确认后不再悬挂", () => {
+  const event = makeEvent({ id: "new-plan", kind: "regular", announcedAt: "2026-12-28T01:00:00Z" });
+  const data = { scheduled: { event, scheduledFor: null }, latest_update: event };
+  eq(buildDisplay(data, holidayNow).planText, "已预告, 时间待定");
+  eq(buildDisplay(data, Date.parse("2026-12-30T01:00:00Z")).planText, "待公布");
+  eq(buildDisplay({ ...data, latest_confirmed_reset: makeEvent({
+    id: "finished", announcedAt: "2026-12-28T01:15:00Z",
+  }) }, holidayNow).planText, "待公布");
+  eq(buildDisplay({ scheduled: { event, scheduledFor: "invalid" } }, holidayNow).planText, "待公布");
+});
+
+test("带明确时区的当日时刻: 支持夏令时跨日换算, 不把未来或截止时间当触发", () => {
+  const at = Date.parse("2026-07-02T00:10:00Z");
+  const body = rssItem.replace("28 Dec 2026 00:04:56", "02 Jul 2026 00:04:56");
+  const run = (phrase: string) => buildDisplay(mergeSources(null, null,
+    parseDigest(rss(body.replace("at 4pm PST", phrase)), at), at), at);
+  match(run("at 5pm PDT").text, /07\/02 08:00 已触发/);
+  for (const phrase of ["at 6pm PDT", "by 5pm PDT", "tomorrow at 5pm PDT"]) {
+    ok(!run(phrase).text.includes("已触发"));
+  }
+});
+
+test("触发不等于完成: 部分推送、无关的完成措辞均不算全量确认", () => {
+  eq(isCompletionText("Mostly propagated. Second reset landing tomorrow by 4pm PST."), false);
+  eq(isCompletionText("The update is done."), false);
+  eq(isCompletionText("尚未确认重置已完成"), false);
+  eq(isCompletionText("Reset has not landed."), false);
+});
+
+test("双源集成: 命令强刷时 NextReset 失败, 保留历史和单源标志, 不重复提醒", async (t) => {
+  t.mock.method(Date, "now", () => holidayNow);
+  await withTempCache(async (file) => {
+    const mock = createMockPi();
+    const original = globalThis.fetch;
+    const requests: string[] = [];
+    const { ctx, statuses, notifications } = createMockCtx(CODEX_MODEL, ["[立即刷新]", "[关闭]"]);
+    globalThis.fetch = async (url) => {
+      requests.push(String(url));
+      if (url === DIGEST_URL) return new Response(rss(rssItem));
+      return requests.length <= 2 ? Response.json(holiday) : new Response(null, { status: 503 });
+    };
+    try {
+      extension(mock.pi);
+      await mock.handlers["session_start"][0](undefined, ctx);
+      await mock.commands["codex-reset-tracker"].handler("", ctx);
+      eq(requests.length, 4);
+      eq(requests.filter(url => url === DIGEST_URL).length, 2);
+      const saved = readCache(file);
+      eq(saved?.payload?.missingSource, "NextReset");
+      eq(saved?.payload?.history?.length, 2);
+      eq(saved?.lastNotifiedId, holiday.latest_update?.id);
+      match(statuses.at(-1)?.[1] ?? "", /08:00 已触发.*!单源/);
+      ok(!notifications.some(msg => msg.includes("Tibo 新公告")));
+    } finally {
+      globalThis.fetch = original;
+      await mock.handlers["session_shutdown"][0](undefined, ctx);
+    }
+  });
+});
+
 test("formatBeijing 使用固定 UTC+8, 不随系统时区变化", () => {
   eq(formatBeijing(Date.parse("2026-12-03T08:00:00Z")), "12/03 16:00");
   eq(formatBeijing(Date.parse("2026-12-03T00:00:00Z")), "12/03 08:00");
@@ -112,7 +265,7 @@ test("buildDisplay: 已宣布重置显示时间与倒计时", () => {
   const now = Date.parse("2026-12-03T04:30:00Z");
   const display = buildDisplay(makePayload(), now);
   eq(display.kind, "scheduled");
-  eq(display.text, "Tibo ↻ 12/03 16:00 前 (3h30m)");
+  eq(display.text, "Tibo ↻ 上次 未知 | 下次 12/03 16:00 前 (3h30m)");
 });
 
 test("buildDisplay: 公告含精确时间时不加「前」", () => {
@@ -125,14 +278,14 @@ test("buildDisplay: 公告含精确时间时不加「前」", () => {
     latest_update: makeEvent({ summary: { en: EVENT_TEXT_PRECISE } }),
   });
   const display = buildDisplay(payload, now);
-  eq(display.text, "Tibo ↻ 12/03 16:00 (3h30m)");
+  eq(display.text, "Tibo ↻ 上次 未知 | 下次 12/03 16:00 (3h30m)");
 });
 
-test("buildDisplay: 到点且无完成信号显示重置中(保守)", () => {
+test("buildDisplay: 到点且无完成信号显示待确认(保守)", () => {
   const now = Date.parse("2026-12-03T09:00:00Z");
   const display = buildDisplay(makePayload({ meta: { checked_at: "2026-12-03T08:55:00.000Z", fresh: true } }), now);
   eq(display.kind, "in_progress");
-  eq(display.text, "Tibo ↻ 12/03 16:00 重置中");
+  eq(display.text, "Tibo ↻ 上次 未知 | 下次 12/03 16:00 已到点, 待确认");
 });
 
 test("buildDisplay: 到点且有严格晚于计划公告的完成信号显示已重置", () => {
@@ -147,10 +300,10 @@ test("buildDisplay: 到点且有严格晚于计划公告的完成信号显示已
   });
   const display = buildDisplay(payload, now);
   eq(display.kind, "completed");
-  eq(display.text, "Tibo ✓ 12/03 16:00 已重置");
+  eq(display.text, "Tibo ✓ 上次公告 12/03 16:40 已重置 | 下次 待公布");
 });
 
-test("buildDisplay: 无计划时 48 小时内确认显示已重置, 超过 48 小时显示上次重置时间", () => {
+test("buildDisplay: 无计划时始终显示上次确认公告和下次状态", () => {
   const recent = makePayload({
     scheduled: null,
     latest_update: makeEvent({
@@ -171,17 +324,17 @@ test("buildDisplay: 无计划时 48 小时内确认显示已重置, 超过 48 �
     }),
   });
   const oldDisplay = buildDisplay(old, Date.parse("2026-12-03T09:00:00Z"));
-  eq(oldDisplay.kind, "no_plan");
-  eq(oldDisplay.text, "Tibo: 暂无计划 (上次 13d 前)");
+  eq(oldDisplay.kind, "completed");
+  eq(oldDisplay.text, "Tibo ✓ 上次公告 11/20 16:40 已重置 | 下次 待公布");
 });
 
 test("buildDisplay: 暂无计划且无历史确认记录", () => {
   const display = buildDisplay(
-    makePayload({ scheduled: null, meta: { checked_at: "2026-12-03T08:55:00.000Z", fresh: true } }),
+    makePayload({ scheduled: null, latest_update: undefined, meta: { checked_at: "2026-12-03T08:55:00.000Z", fresh: true } }),
     Date.parse("2026-12-03T09:00:00Z"),
   );
   eq(display.kind, "no_plan");
-  eq(display.text, "Tibo: 暂无重置计划");
+  eq(display.text, "Tibo ↻ 上次 未知 | 下次 待公布");
 });
 
 test("buildDisplay: 拉取失败且无缓存", () => {
@@ -202,7 +355,7 @@ test("buildDisplay: 数据过期标记", () => {
 test("buildDisplay: 离线标记(沿用旧数据)", () => {
   const now = Date.parse("2026-12-03T04:30:00Z");
   const display = buildDisplay(makePayload(), now, { offline: true });
-  eq(display.text, "Tibo ↻ 12/03 16:00 前 (3h30m) !离线");
+  eq(display.text, "Tibo ↻ 上次 未知 | 下次 12/03 16:00 前 (3h30m) !离线");
 });
 
 test("findCompletionTs: 计划公告自身的 all done 历史描述不算本次完成", () => {
@@ -360,10 +513,10 @@ test("回归: 'Reset landed.' 类用量重置记录应认定为最近一次重�
     meta: { checked_at: "2026-12-12T07:46:05.974Z", fresh: true },
   };
 
-  eq(buildDisplay(payload, Date.parse("2026-12-12T07:46:00.000Z")).text, "Tibo ✓ 12/12 12:09 已重置");
+  eq(buildDisplay(payload, Date.parse("2026-12-12T07:46:00.000Z")).text, "Tibo ✓ 上次公告 12/12 12:09 已重置 | 下次 待公布");
 
   const nextDay: StatusPayload = { ...payload, meta: { checked_at: "2026-12-14T05:00:00.000Z", fresh: true } };
-  eq(buildDisplay(nextDay, Date.parse("2026-12-14T05:09:55.000Z")).text, "Tibo: 暂无计划 (上次 2d 前)");
+  eq(buildDisplay(nextDay, Date.parse("2026-12-14T05:09:55.000Z")).text, "Tibo ✓ 上次公告 12/12 12:09 已重置 | 下次 待公布");
 });
 
 test("hasActiveSchedule 与 pickPrimaryAnnouncement: scheduledFor 为 null 时不被旧 scheduled.event 遮挡", () => {
@@ -454,7 +607,7 @@ test("buildPanelLines: 真实结构下展示最新动态、发布时间、节奏
   ok(!joined.includes("2102463847714247142"), "不应展示旧链接");
   ok(!joined.includes("&mdash;"), "HTML 实体应已解码/剥离");
   ok(lines.some((l) => l.includes("· 公告: 12/03 15:47 (5天前) · Codex 用量重置记录")));
-  ok(lines.some((l) => l.includes("· 节奏: 上次重置 12/03 15:47 (5天前) · 均隔 5.9天, 共 76 次")));
+  ok(lines.some((l) => l.includes("· 节奏: 上次公告 12/03 15:47 (5天前) · NextReset · 均隔 5.9天, 共 76 次")));
   ok(lines.some((l) => l.includes("· 近期[12/03]: My dot just confirmed that the reset is done")));
   ok(lines.some((l) => l.includes("· 近期[11/26]: Banked reset is online")));
 });
@@ -513,7 +666,8 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 function stubFetch(payloads: StatusPayload[]) {
   let calls = 0;
   const original = globalThis.fetch;
-  globalThis.fetch = (async () => {
+  globalThis.fetch = (async (url) => {
+    if (url === DIGEST_URL) return new Response(rss(""));
     const payload = payloads[Math.min(calls, payloads.length - 1)];
     calls += 1;
     return { ok: true, status: 200, json: async () => payload } as Response;
@@ -574,7 +728,7 @@ test("集成: 启动即拉取并渲染状态栏, 首次不通知", async () => {
       await delay(50);
       const last = statuses.at(-1);
       eq(last?.[0], STATUS_KEY);
-      match(last?.[1] ?? "", /^Tibo ↻ \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/);
+      match(last?.[1] ?? "", /^Tibo ↻ 上次 未知 \| 下次 \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/);
       eq(notifications.length, 0);
       eq(fetchStub.calls, 1);
       await mock.handlers["session_shutdown"][0](undefined, ctx);
@@ -600,7 +754,7 @@ test("集成: 非 GPT 订阅模型启动不拉取且不显示, 切回后触发�
       ctx.model = CODEX_MODEL;
       await mock.handlers["model_select"][0]({ model: CODEX_MODEL }, ctx);
       eq(fetchStub.calls, 1, "切回 GPT 订阅模型应触发拉取");
-      match(statuses.at(-1)?.[1] ?? "", /^Tibo ↻ \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/, "切回 GPT 订阅模型应恢复状态栏");
+      match(statuses.at(-1)?.[1] ?? "", /^Tibo ↻ 上次 未知 \| 下次 \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/, "切回 GPT 订阅模型应恢复状态栏");
       await mock.handlers["session_shutdown"][0](undefined, ctx);
     } finally {
       fetchStub.restore();
@@ -670,7 +824,7 @@ test("集成: 拉取失败保留旧数据并标记离线", async () => {
       await delay(50);
       const last = statuses.at(-1);
       eq(last?.[0], STATUS_KEY);
-      match(last?.[1] ?? "", /^Tibo ↻ \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\) !离线$/);
+      match(last?.[1] ?? "", /^Tibo ↻ 上次 未知 \| 下次 \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\) !离线$/);
       await mock.handlers["session_shutdown"][0](undefined, ctx);
     } finally {
       failStub.restore();
@@ -742,7 +896,7 @@ test("集成: 命令面板立即刷新失败时提示 warning 而非成功, 非 
       await delay(50);
       eq(calls, 0);
       await mock.commands["codex-reset-tracker"].handler("", ctx);
-      eq(calls, 2, "打开面板应自动拉取一次, 点立即刷新再拉取一次");
+      eq(calls, 4, "首次打开和手动刷新各请求两个源");
       ok(notifications.some((m) => m.includes("刷新失败")), "刷新失败应提示失败信息");
       ok(!notifications.some((m) => m === "已刷新重置动态"), "失败时不应提示成功");
       await mock.handlers["session_shutdown"][0](undefined, ctx);
@@ -766,7 +920,7 @@ test("集成: 写缓存失败时不误标离线", async () => {
     await mock.handlers["session_start"][0](undefined, ctx);
     await delay(50);
     const lastText = statuses.at(-1)?.[1] ?? "";
-    match(lastText, /^Tibo ↻ \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/);
+    match(lastText, /^Tibo ↻ 上次 未知 \| 下次 \d{2}\/\d{2} \d{2}:\d{2} 前 \(3h30m\)$/);
     ok(!lastText.includes("!离线"), "写缓存失败不应误判为网络离线");
     await mock.handlers["session_shutdown"][0](undefined, ctx);
   } finally {
