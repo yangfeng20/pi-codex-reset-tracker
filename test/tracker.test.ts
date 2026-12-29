@@ -18,6 +18,8 @@ import extension, {
   mergeSources,
   parseDigest,
   DIGEST_URL,
+  WATCH_URL,
+  parseWatch,
   buildPanelLines,
   createTrackerPanel,
   currentAnnouncementId,
@@ -74,6 +76,50 @@ function makePayload(overrides: Partial<StatusPayload> = {}): StatusPayload {
 /* ==================== 单元测试 ==================== */
 
 const holidayNow = Date.parse("2026-12-28T02:00:00Z");
+const watchNow = Date.parse("2026-12-29T01:38:43Z");
+const observed = "2137685978311720999";
+const announced = "2137714741552595054";
+const watchHtml = `<article id="reset-forecast-forecast-${announced}">
+  <h3>Tibo announced a reset</h3><a href="https://x.com/thsottiaux/status/${announced}">Tibo</a>
+  <p>We will reset again tomorrow</p></article>
+  <article id="reset-forecast-forecast-${observed}"><h3>Reset has occurred</h3>
+  <dd>Direct quota reset</dd><time dateTime="2026-12-28T23:45:00.000Z"></time></article>
+  <a href="https://x.com/thsottiaux/status/${observed}"><p>Ship a reset by 4pm PST.</p></a>`;
+
+test("12/29 交叉验证: 07:45 是第三方观测, 08:58 是下次预告, 窗口到期不等于执行时间", () => {
+  const watch = parseWatch(watchHtml, watchNow);
+  const status = { ...holiday, scheduled: { event: watch.plan, scheduledFor: "2026-12-30T08:00:00Z" } };
+  const data = mergeSources(null, status, parseDigest(rss(rssItem), watchNow), watchNow, watch)!;
+  const panel = buildPanelLines(data, false, watchNow).join("\n");
+  match(panel, /12\/29 07:45/);
+  match(panel, /公告: 12\/29 08:58/);
+  match(panel, /WillCodexReset .*第三方观测/);
+  match(panel, /下次 已预告, 时间待定/);
+  ok(!panel.includes("12/30 16:00"));
+  eq(currentAnnouncementId(data), announced);
+  const fallback = mergeSources(data, status, null, watchNow, null)!;
+  eq(fallback.history?.[0].event.id, observed);
+  eq(buildDisplay(fallback, watchNow).planText, "已预告, 时间待定");
+});
+
+test("第三个来源可以独立工作, 同帖合并且上次重置不会重复计入计划", () => {
+  const watch = parseWatch(watchHtml, watchNow);
+  const cached = mergeSources(null, null, null, watchNow, watch)!;
+  eq(cached.history?.length, 1);
+  eq(buildDisplay(cached, watchNow).planText, "已预告, 时间待定");
+  const data = mergeSources(null, { scheduled: { event: watch.resets[0].event, scheduledFor: "2026-12-29T00:00:00Z" } },
+    [watch.resets[0].event], watchNow, { resets: watch.resets })!;
+  eq(data.history?.length, 1);
+  eq(buildDisplay(data, watchNow).planText, "待公布");
+  match(buildDisplay(data, watchNow).text, /07:45/);
+});
+
+test("拒绝储备重置、未来观测和缺少原帖佐证的卡片", () => {
+  for (const html of [watchHtml.replace("Direct quota reset", "Banked reset"),
+    watchHtml.replace("2026-12-28T23", "2026-12-30T23"), watchHtml.replace("status/" + observed, "status/1")]) {
+    eq(parseWatch(html, watchNow).resets.length, 0);
+  }
+});
 const holiday: StatusPayload = {
   latest_update: {
     id: "2137338978378641753",
@@ -192,7 +238,7 @@ test("触发不等于完成: 部分推送、无关的完成措辞均不算全量
   eq(isCompletionText("Reset has not landed."), false);
 });
 
-test("双源集成: 命令强刷时 NextReset 失败, 保留历史和单源标志, 不重复提醒", async (t) => {
+test("多源集成: 命令强刷时仅 LimitDigest 成功, 保留历史和单源标志, 不重复提醒", async (t) => {
   t.mock.method(Date, "now", () => holidayNow);
   await withTempCache(async (file) => {
     const mock = createMockPi();
@@ -208,7 +254,8 @@ test("双源集成: 命令强刷时 NextReset 失败, 保留历史和单源标�
       extension(mock.pi);
       await mock.handlers["session_start"][0](undefined, ctx);
       await mock.commands["codex-reset-tracker"].handler("", ctx);
-      eq(requests.length, 4);
+      eq(requests.length, 6);
+      eq(requests.filter(url => url === WATCH_URL).length, 2);
       eq(requests.filter(url => url === DIGEST_URL).length, 2);
       const saved = readCache(file);
       eq(saved?.payload?.missingSource, "NextReset");
@@ -667,6 +714,7 @@ function stubFetch(payloads: StatusPayload[]) {
   let calls = 0;
   const original = globalThis.fetch;
   globalThis.fetch = (async (url) => {
+    if (url === WATCH_URL) return new Response(null, { status: 503 });
     if (url === DIGEST_URL) return new Response(rss(""));
     const payload = payloads[Math.min(calls, payloads.length - 1)];
     calls += 1;
@@ -896,7 +944,7 @@ test("集成: 命令面板立即刷新失败时提示 warning 而非成功, 非 
       await delay(50);
       eq(calls, 0);
       await mock.commands["codex-reset-tracker"].handler("", ctx);
-      eq(calls, 4, "首次打开和手动刷新各请求两个源");
+      eq(calls, 6, "首次打开和手动刷新各请求三个源");
       ok(notifications.some((m) => m.includes("刷新失败")), "刷新失败应提示失败信息");
       ok(!notifications.some((m) => m === "已刷新重置动态"), "失败时不应提示成功");
       await mock.handlers["session_shutdown"][0](undefined, ctx);

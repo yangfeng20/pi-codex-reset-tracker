@@ -6,7 +6,8 @@ Pi 全局扩展: 自动追踪 Tibo(OpenAI Codex 负责人)在 X 上宣布的 Cod
 在 Pi 底部同时展示最近动态和下次计划, 时间统一为北京时间.
 
 用 [LimitDigest RSS](https://limitdigest.com/resets/feed.xml) 的 Codex 普通重置分类识别事件,
-从 [NextReset](https://nextreset.net/developers/) 补充原帖、确认记录和计划. 按原帖 ID 合并,
+从 [NextReset](https://nextreset.net/developers/) 补充原帖、确认记录和计划,
+并读取 [WillCodexReset](https://willcodexreset.com/) 的公开预告和普通重置观测卡片. 按 Tibo 原帖 ID 合并,
 不需要密钥、LLM 或额外 npm 依赖.
 
 ## 状态栏效果
@@ -21,6 +22,7 @@ Tibo: 获取失败
 
 - "已触发" 表示已分类的记录给出了明确触发时刻, 不代表个人账号已到账. 只有发帖时间时标为公告时间. 完成状态需要确认记录或明确的完成表述.
 - 更新的公告暂时无法分类时显示 "待核实", 历史依据留在详情面板. 不把储备重置当作普通重置.
+- 第三方观测时间显示为 "左右", 不等同于官方确认. 仅说 today 或 tomorrow 时不把窗口结束时间当成计划时间.
 - 有结构化计划时间才倒计时, 截止时间加 "前". 到点未确认最多保留 2 小时. 没有时间的普通预告最多提示 48 小时. 不按历史均值预测.
 - 第三方来源可能延迟或漏收. "待公布" 表示当前没有可用的预告, 不排除临时重置.
 - 仅在当前模型为 GPT 订阅(官方 Codex)模型时显示并定时轮询, 非 Codex 模型不空跑请求, 判定口径与
@@ -53,7 +55,7 @@ Tibo: 获取失败
 - 启动即取数据, 之后每 5 分钟自动刷新(满足 API 端 1 次/分钟的轮询下限)。
 - 缓存新鲜(5 分钟内)时其他实例直接复用, 不重复请求。
 - 缓存采用临时文件 + 原子改名写入, 并发安全; 文件损坏自动容忍(视为无缓存)。
-- 保留最近 64 条重置证据. 单源失败时标记 `!单源`, 双源不可用时沿用缓存并标记 `!离线`, 数据过期显示 `!过期`.
+- 保留最近 64 条重置证据. 仅一个来源可用时标记 `!单源`, 全部不可用时沿用缓存并标记 `!离线`, 数据过期显示 `!过期`.
 
 ## 安装
 
@@ -86,7 +88,7 @@ npm test
 
 ## 隐私
 
-- 自动或手动刷新时并行 GET `https://limitdigest.com/resets/feed.xml` 和 `https://nextreset.net/api/status`.
+- 自动或手动刷新时并行 GET `https://willcodexreset.com/`, `https://limitdigest.com/resets/feed.xml` 和 `https://nextreset.net/api/status`.
 - 不读取或外发个人账户用量. 缓存包含公开公告、归并后的历史、采集状态和通知基线.
 
 ## License

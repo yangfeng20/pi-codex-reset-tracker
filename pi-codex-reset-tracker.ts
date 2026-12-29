@@ -14,7 +14,7 @@
  *   - 多 Pi 实例共享本地缓存文件, 网络异常时保留最近一次有效数据并标记时效性
  *   - 状态栏 key 为 "usage-tibo-reset", 紧随 @narumitw/pi-usage 的 "usage" 状态之后展示, 不互相覆盖
  *
- * 数据来源: LimitDigest RSS 和 NextReset JSON, 无需密钥
+ * 数据来源: WillCodexReset 公开卡片, LimitDigest RSS 和 NextReset JSON, 无需密钥
  */
 
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -33,6 +33,7 @@ export const STATUS_KEY = "usage-tibo-reset";
 /** 数据源地址(公开 API) */
 export const API_URL = "https://nextreset.net/api/status";
 export const DIGEST_URL = "https://limitdigest.com/resets/feed.xml";
+export const WATCH_URL = "https://willcodexreset.com/";
 
 /** 官网地址 */
 export const SITE_URL = "https://nextreset.net/zh/#codex";
@@ -84,12 +85,14 @@ interface ResetRecord {
   digest?: boolean;
   confirmed?: boolean;
   triggeredAt?: number;
+  observedAt?: number;
 }
 
 /** NextReset 摘要与本地归并数据. 历史字段可选, 兼容旧缓存. */
 export interface StatusPayload {
   history?: ResetRecord[];
   syncedAt?: number;
+  sources?: string[];
   missingSource?: "NextReset" | "LimitDigest";
   latest_update?: Announcement;
   latest_broad_reset?: Announcement;
@@ -336,6 +339,57 @@ function hasUndatedPlan(payload: StatusPayload | null | undefined, now: number):
     announced <= now && now - announced < UNDATED_PLAN_MS;
 }
 
+export interface WatchSnapshot {
+  resets: ResetRecord[];
+  plan?: Announcement;
+}
+
+/** 只解析公开展示的预告卡和对应的 Tibo 帖, 不执行页面脚本. */
+export function parseWatch(html: string, now: number): WatchSnapshot {
+  const snapshot: WatchSnapshot = { resets: [] };
+  const clean = (s: string) => decodeHtmlEntities(s.replace(/<[^>]*>/g, " "))
+    .replace(/&#x27;/gi, "'").replace(/[\x00-\x1f\x7f-\x9f]/g, " ").replace(/\s+/g, " ").trim();
+  const posts = new Map<string, string>();
+  for (const [, id, body] of html.matchAll(/<a\b[^>]*href="https:\/\/x\.com\/thsottiaux\/status\/(\d{18,20})"[^>]*>([\s\S]*?)<\/a>/gi)) {
+    const excerpt = body.match(/<p\b[^>]*>([\s\S]*?)<\/p>/i)?.[1];
+    if (excerpt) posts.set(id, clean(excerpt).slice(0, 1000));
+  }
+  for (const [, id, body] of html.matchAll(/<article\b[^>]*id="reset-forecast-forecast-(\d{18,20})"[^>]*>([\s\S]*?)<\/article>/gi)) {
+    // X 帖子 ID 的高位记录发布时间, 与站点观测到的重置时刻分开.
+    const posted = Number(BigInt(id) >> 22n) + 1288834974657;
+    const sourceUrl = "https://x.com/thsottiaux/status/" + id;
+    if (posted > now || (!posts.has(id) && !body.includes('href="' + sourceUrl + '"'))) continue;
+    const label = clean(body);
+    const heading = clean(body.match(/<h3\b[^>]*>([\s\S]*?)<\/h3>/i)?.[1] ?? "");
+    const event: Announcement = {
+      id, sourceUrl, kind: "regular", announcedAt: new Date(posted).toISOString(),
+      summary: { en: posts.get(id) ?? clean(body.match(/<p\b[^>]*>([^<]+)<\/p>/i)?.[1] ?? "") },
+    };
+    if (heading === "Reset has occurred" && label.includes("Direct quota reset")) {
+      const at = parseTs(body.match(/<time\b[^>]*datetime="([^"]+)"/i)?.[1]);
+      if (at === undefined || at > now || at < posted - 3600000) continue;
+      event.title = { zh: "Codex 普通重置 (第三方观测)" };
+      snapshot.resets.push({ event, observedAt: at });
+    } else if (heading === "Tibo announced a reset" && !/\b(banked|reset card|credits?)\b/i.test(label)
+        && posted > publication(snapshot.plan) && now - posted < UNDATED_PLAN_MS) {
+      event.title = { zh: "Codex 重置预告" };
+      snapshot.plan = event;
+    }
+  }
+  if (!snapshot.resets.length && !snapshot.plan) throw new Error("未取得可核对的公开预告或重置记录");
+  return snapshot;
+}
+
+/** 不用相对日期的窗口结束时刻生成倒计时. 有明确钟点或 EOD 时保留原有截止语义. */
+function hasOnlyDay(event: Announcement): boolean {
+  const text = announcementText(event);
+  return /\b(?:tomorrow|today)\b/i.test(text) && !/\b(?:eod|end of (?:the )?day|\d{1,2}(?::\d{2}|\s*[ap]\.?m\.?))\b/i.test(text);
+}
+
+function recordTime(record: ResetRecord): number {
+  return record.observedAt ?? record.triggeredAt ?? publication(record.event);
+}
+
 /** 两个数据源以原帖 ID 关联. 历史只保存有效重置证据, 不能用一次空响应清掉上次记录. */
 function collectHistory(payload: StatusPayload, feed: Announcement[], now: number): ResetRecord[] {
   const byId = new Map<string, ResetRecord>();
@@ -351,7 +405,7 @@ function collectHistory(payload: StatusPayload, feed: Announcement[], now: numbe
     const event = record.digest && old ? old.event : a;
     const triggeredAt = old?.triggeredAt ?? record.triggeredAt ??
       (digest ? explicitTime(announcementText(a), at) : undefined);
-    byId.set(key, { event, confirmed, digest, triggeredAt });
+    byId.set(key, { event, confirmed, digest, triggeredAt, observedAt: record.observedAt ?? old?.observedAt });
   };
   for (const record of payload.history ?? []) add(record);
   for (const event of feed) add({ event, digest: true });
@@ -361,14 +415,15 @@ function collectHistory(payload: StatusPayload, feed: Announcement[], now: numbe
     const confirmed = event === payload.latest_confirmed_reset || isCompletionAnnouncement(event);
     if (confirmed || (event.id && byId.has(event.id))) add({ event, confirmed });
   }
-  return [...byId.values()].sort((a, b) => publication(b.event) - publication(a.event)).slice(0, 64);
+  return [...byId.values()].sort((a, b) => recordTime(b) - recordTime(a)).slice(0, 64);
 }
 
-/** 归并一次采集. 两路独立降级, 旧版缓存也可作为历史输入. */
+/** 归并一次采集. 各来源独立降级, 旧版缓存也可作为历史输入. */
 export function mergeSources(
   previous: StatusPayload | null, status: StatusPayload | null, feed: Announcement[] | null, now: number,
+  watch?: WatchSnapshot | null,
 ): StatusPayload | null {
-  if (!status && !feed?.length) return previous;
+  if (!status && !feed?.length && !watch) return previous;
   const prior = previous ? collectHistory(previous, [], now) : [];
   const data: StatusPayload = { ...(status ?? previous), history: prior };
   if (previous && publication(previous.latest_update) > publication(data.latest_update)) {
@@ -382,7 +437,20 @@ export function mergeSources(
     data.scheduled = oldPlan;
   }
   data.missingSource = !status ? "NextReset" : !feed ? "LimitDigest" : undefined;
-  data.history = collectHistory(data, feed ?? [], now);
+  data.sources = [...(status ? ["NextReset"] : []), ...(feed ? ["LimitDigest"] : []), ...(watch ? ["WillCodexReset"] : [])];
+  const plan = watch?.plan;
+  if (plan && plan.id !== data.scheduled?.event?.id && publication(plan) > publication(data.scheduled?.event)) {
+    data.scheduled = { event: plan, scheduledFor: null };
+  }
+  if (data.scheduled?.event && (hasOnlyDay(data.scheduled.event) || (plan && plan.id === data.scheduled.event.id && hasOnlyDay(plan)))) {
+    data.scheduled = { ...data.scheduled, scheduledFor: null };
+  }
+  data.history = collectHistory({ ...data, history: [...prior, ...(watch?.resets ?? [])] }, feed ?? [], now);
+  const last = data.history[0];
+  if (last?.observedAt && data.scheduled?.event && (last.event.id === data.scheduled.event.id ||
+      (publication(data.scheduled.event) < last.observedAt && (parseTs(data.scheduled.scheduledFor ?? undefined) ?? 0) <= now))) {
+    data.scheduled = null;
+  }
   data.syncedAt = now;
   return data;
 }
@@ -439,16 +507,17 @@ export function findCompletionTs(payload: StatusPayload, scheduledEvent?: Announ
 export function buildDisplay(payload: StatusPayload | null, now: number, opts: { offline?: boolean } = {}): DisplayState {
   if (!payload) return { kind: "fetch_failed", text: "Tibo: 获取失败", planText: "未知" };
   const last = payload.history?.[0] ?? collectHistory(payload, [], now)[0];
-  const posted = publication(last?.event);
+  const posted = last ? Math.max(publication(last.event), last.observedAt ?? 0) : 0;
   const update = payload.latest_update;
   const undated = hasUndatedPlan(payload, now) && publication(payload.scheduled?.event) > posted;
   const plan = hasActiveSchedule(payload) || undated ? payload.scheduled : undefined;
   const due = parseTs(plan?.scheduledFor ?? undefined);
   const pending = update && update.kind !== "banked" && publication(update) > posted &&
     publication(update) <= now && (!update.id || update.id !== payload.scheduled?.event?.id);
-  const when = last && formatBeijing(last.triggeredAt ?? posted);
+  const when = last && formatBeijing(recordTime(last));
   const phase = last?.confirmed ? "已重置" : last?.triggeredAt ? "已触发" : "重置记录";
-  const lastText = last ? (last.triggeredAt ? `上次 ${when} ${phase}` : `上次公告 ${when} ${phase}`) : "上次 未知";
+  const lastText = last?.observedAt ? `上次 ${when} 左右`
+    : last ? (last.triggeredAt ? `上次 ${when} ${phase}` : `上次公告 ${when} ${phase}`) : "上次 未知";
   const recent = pending ? `动态 ${formatBeijing(publication(update))} 待核实` : lastText;
   let kind: DisplayState["kind"] = pending ? "update" : last?.confirmed ? "completed" : last ? "reported" : "no_plan";
   let planText = "待公布";
@@ -463,15 +532,17 @@ export function buildDisplay(payload: StatusPayload | null, now: number, opts: {
     kind = "in_progress";
     planText = `${formatBeijing(due)} 已到点, 待确认`;
   }
-  const flags = (isStale(payload, now) ? " !过期" : "") + (opts.offline ? " !离线" : payload.missingSource ? " !单源" : "");
+  const flags = (isStale(payload, now) ? " !过期" : "") + (opts.offline ? " !离线" : payload.sources?.length === 1 ? " !单源" : "");
   const icon = !pending && last?.confirmed ? "✓" : "↻";
-  const basis = last ? (last.digest ? "LimitDigest" : "NextReset") : undefined;
-  const evidence = last && `${pending ? "历史" : "上次"}${last.triggeredAt ? "触发" : "公告"} ${when} (${formatRelativeAgo(last.triggeredAt ?? posted, now)}) · ${basis}`;
+  const basis = last?.observedAt ? "WillCodexReset (第三方观测)" : last?.digest ? "LimitDigest" : "NextReset";
+  const label = last?.observedAt ? "重置约" : last?.triggeredAt ? "触发" : "公告";
+  const evidence = last && `${pending ? "历史" : "上次"}${label} ${when} (${formatRelativeAgo(recordTime(last), now)}) · ${basis}`;
   return { kind, text: `Tibo ${icon} ${recent} | 下次 ${planText}${flags}`, planText, evidence };
 }
 
 function sourceLabel(payload: StatusPayload | null): string {
   if (!payload) return "未采集";
+  if (payload.sources?.length) return payload.sources.join(" + ");
   if (payload.missingSource) return `${payload.missingSource} 未更新`;
   return payload.syncedAt ? "LimitDigest + NextReset" : "NextReset";
 }
@@ -1295,6 +1366,12 @@ async function fetchStatus(): Promise<StatusPayload> {
   return { latest_update, latest_confirmed_reset, latest_broad_reset, scheduled, statistics, meta };
 }
 
+async function fetchWatch(): Promise<WatchSnapshot> {
+  const res = await fetch(WATCH_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`WillCodexReset HTTP ${res.status}`);
+  return parseWatch(await res.text(), Date.now());
+}
+
 async function fetchDigest(): Promise<Announcement[]> {
   const res = await fetch(DIGEST_URL, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   if (!res.ok) throw new Error(`LimitDigest HTTP ${res.status}`);
@@ -1349,7 +1426,7 @@ export default function (pi: ExtensionAPI): void {
     if (inFlight) return inFlight;
     const run = (async (): Promise<boolean> => {
       const cache = readCache(cachePath);
-      if (!force && cache?.payload?.syncedAt && !shouldFetch(cache, Date.now(), REFRESH_INTERVAL_MS)) {
+      if (!force && cache?.payload?.sources && !shouldFetch(cache, Date.now(), REFRESH_INTERVAL_MS)) {
         payload = cache?.payload ?? payload;
         offline = false;
         render();
@@ -1359,8 +1436,8 @@ export default function (pi: ExtensionAPI): void {
         payload = cache.payload;
         render();
       }
-      const [statusResult, feedResult] = await Promise.allSettled([
-        fetchStatus(), fetchDigest(),
+      const [statusResult, feedResult, watchResult] = await Promise.allSettled([
+        fetchStatus(), fetchDigest(), fetchWatch(),
       ]);
       const status = statusResult.status === "fulfilled" ? statusResult.value : null;
       const feed = feedResult.status === "fulfilled" ? feedResult.value : null;
@@ -1368,14 +1445,15 @@ export default function (pi: ExtensionAPI): void {
       const shared = readCache(cachePath) ?? cache;
       const previous = (payload?.syncedAt ?? 0) > (shared?.payload?.syncedAt ?? 0)
         ? payload : shared?.payload ?? payload;
-      offline = !status && !feed?.length;
+      const watch = watchResult.status === "fulfilled" ? watchResult.value : null;
+      offline = !status && !feed?.length && !watch;
       if (offline) {
         payload = previous;
         render();
         return false;
       }
       const now = Date.now();
-      const data = mergeSources(previous, status, feed, now)!;
+      const data = mergeSources(previous, status, feed, now, watch)!;
       payload = data;
       const baseline = shared?.lastNotifiedId ?? null;
       const event = pickPrimaryAnnouncement(data, now);
@@ -1441,7 +1519,7 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.registerCommand("codex-reset-tracker", {
-    description: "查看上次 Codex 重置、下次计划及原帖, 刷新 LimitDigest 和 NextReset",
+    description: "查看上次 Codex 重置、下次计划及原帖, 刷新三个公开来源",
     handler: async (_args: string, ctx: ExtensionCommandContext) => {
       if (inFlight || !payload?.syncedAt || Date.now() - payload.syncedAt >= REFRESH_INTERVAL_MS) {
         await refresh(false);
